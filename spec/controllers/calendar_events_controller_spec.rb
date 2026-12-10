@@ -338,6 +338,105 @@ describe CalendarEventsController, type: :controller do
     end
   end
 
+  describe 'recurring event scopes' do
+    let(:start) { Time.utc(2030, 1, 6, 10, 0) }
+    let!(:series) do
+      create :calendar_event, created_by: user, team: team, subject: repository_row, name: 'Weekly',
+                              frequency: 'WEEKLY', start_datetime: start, end_datetime: start + 1.hour
+    end
+    let(:occurrence) { start + 1.week }
+    let(:update_params) do
+      { id: series.id, subject_id: repository_row.id, subject_type: 'RepositoryRow', name: 'Moved',
+        start_datetime: (occurrence + 1.hour).iso8601, end_datetime: (occurrence + 2.hours).iso8601,
+        occurrence_start_at: occurrence.iso8601 }
+    end
+
+    it 'creates an override with scope this' do
+      expect { put :update, params: update_params.merge(scope: 'this'), format: :json }
+        .to change(CalendarEvent, :count).by(1)
+
+      expect(response).to have_http_status(:success)
+      override = series.exceptions.sole
+      expect(response.parsed_body['data']['id'].to_i).to eq override.id
+      expect(response.parsed_body['data']['attributes']['recurring_event_id']).to eq series.id
+      expect(series.reload.name).to eq 'Weekly'
+    end
+
+    it 'returns unprocessable entity for an invalid occurrence' do
+      put :update, params: update_params.merge(scope: 'this', occurrence_start_at: (occurrence + 1.minute).iso8601),
+                   format: :json
+
+      expect(response).to have_http_status(:unprocessable_entity)
+    end
+
+    def index_occurrences(window_start: start, window_end: start + 3.weeks)
+      get :index, params: { parent_type: 'Repository', parent_id: repository.id, event_type: event_type,
+                            start_date: window_start.iso8601, end_date: window_end.iso8601 }, format: :json
+
+      items = response.parsed_body['data'].map { |item| [item['attributes']['calendar_event_id'], item['attributes']] }
+      items.select { |id, _| id == series.id || CalendarEvent.find_by(id: id)&.recurring_event_id == series.id }
+    end
+
+    it 'expands the series into occurrences inside the window' do
+      occurrences = index_occurrences
+
+      expect(occurrences.map(&:first)).to all(eq series.id)
+      expect(response.parsed_body['data'].pluck('id')).to include("#{series.id}-#{occurrence.to_i}")
+      expect(occurrences.map { |_, attributes| Time.zone.parse(attributes['start_at_string']) })
+        .to eq [start, start + 1.week, start + 2.weeks, start + 3.weeks]
+      expect(occurrences.map { |_, attributes| Time.zone.parse(attributes['end_at_string']) })
+        .to eq [start + 1.hour, start + 1.week + 1.hour, start + 2.weeks + 1.hour, start + 3.weeks + 1.hour]
+      expect(occurrences.second.last).to include('occurrence_start_at' => occurrence.iso8601, 'is_recurring' => true)
+    end
+
+    it 'includes an occurrence that started before the window but ends inside it' do
+      occurrences = index_occurrences(window_start: start + 30.minutes, window_end: start + 40.minutes)
+
+      expect(occurrences.map { |_, attributes| attributes['occurrence_start_at'] }).to eq [start.iso8601]
+    end
+
+    it 'hides cancelled occurrences, including the first one' do
+      delete :destroy, params: { id: series.id, scope: 'this', occurrence_start_at: start.iso8601 }, format: :json
+      delete :destroy, params: { id: series.id, scope: 'this', occurrence_start_at: occurrence.iso8601 }, format: :json
+
+      expect(index_occurrences.map { |_, attributes| attributes['occurrence_start_at'] })
+        .to eq [(start + 2.weeks).iso8601, (start + 3.weeks).iso8601]
+    end
+
+    it 'shows an override once, in place of the occurrence it replaces' do
+      put :update, params: update_params.merge(scope: 'this'), format: :json
+      override = series.exceptions.sole
+
+      occurrences = index_occurrences
+      expect(occurrences.count { |id, _| id == override.id }).to eq 1
+      expect(occurrences.find { |id, _| id == override.id }.last)
+        .to include('occurrence_start_at' => occurrence.iso8601, 'is_recurring' => true, 'name' => 'Moved')
+      expect(occurrences.select { |id, _| id == series.id }.map { |_, attributes| attributes['occurrence_start_at'] })
+        .not_to include(occurrence.iso8601)
+    end
+
+    it 'returns one item per event without a window' do
+      get :index, params: { parent_type: 'Repository', parent_id: repository.id, event_type: event_type }, format: :json
+
+      expect(response.parsed_body['data'].count { |item| item['id'].to_i == series.id }).to eq 1
+    end
+
+    it 'rejects an unknown scope on delete with errors' do
+      delete :destroy, params: { id: series.id, scope: 'some', occurrence_start_at: occurrence.iso8601 }, format: :json
+
+      expect(response).to have_http_status(:unprocessable_entity)
+      expect(response.parsed_body['errors']).to be_present
+      expect(series.reload).to be_persisted
+    end
+
+    it 'deletes the whole series with scope all' do
+      put :update, params: update_params.merge(scope: 'this'), format: :json
+
+      expect { delete :destroy, params: { id: series.id, scope: 'all', occurrence_start_at: occurrence.iso8601 }, format: :json }
+        .to change(CalendarEvent, :count).by(-2)
+    end
+  end
+
   describe 'DELETE destroy' do
     let(:params) { { id: calendar_events.first.id } }
     let(:action) { delete :destroy, params: params }

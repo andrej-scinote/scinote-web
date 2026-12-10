@@ -33,13 +33,14 @@
   import { createEventModalPlugin } from '@schedule-x/event-modal'
   import ManageModal from './manage_modal.vue';
   import ConfirmationModal from '../shared/confirmation_modal.vue';
+  import askRecurringScope from './ask_recurring_scope.js';
   import {
     createCalendar,
     createViewDay,
     createViewMonthGrid,
     createViewWeek,
   } from '@schedule-x/calendar'
-  import { createEventRecurrencePlugin, createEventsServicePlugin } from "@schedule-x/event-recurrence";
+  import { createEventsServicePlugin } from '@schedule-x/events-service';
   import { createCurrentTimePlugin } from '@schedule-x/current-time'
   import { createScrollControllerPlugin } from '@schedule-x/scroll-controller'
   import { createCalendarControlsPlugin } from '@schedule-x/calendar-controls'
@@ -115,7 +116,6 @@ import escapeHtml from '../shared/escape_html.js';
         selectedEvent: null,
         eventsServicePlugin: null,
         eventModalPlugin: null,
-        eventRecurrencePlugin: null,
         createCurrentTimePlugin: null,
         scrollControllerPlugin: null,
         calendarControlsPlugin: null
@@ -192,7 +192,6 @@ import escapeHtml from '../shared/escape_html.js';
 
       this.eventsServicePlugin = createEventsServicePlugin();
       this.eventModalPlugin = createEventModalPlugin();
-      this.eventRecurrencePlugin = createEventRecurrencePlugin();
       this.createCurrentTimePlugin = createCurrentTimePlugin();
       this.scrollControllerPlugin = createScrollControllerPlugin({
         initialScroll: '07:50'
@@ -254,8 +253,7 @@ import escapeHtml from '../shared/escape_html.js';
             component.openEventModatWithDateTime(startAt, endAt);
           },
         }
-      }, [this.eventRecurrencePlugin,
-          this.eventsServicePlugin,
+      }, [this.eventsServicePlugin,
           this.eventModalPlugin,
           this.createCurrentTimePlugin,
           this.scrollControllerPlugin,
@@ -293,16 +291,6 @@ import escapeHtml from '../shared/escape_html.js';
       convertRawDateStringToString(date) {
         return date.toString().replace('T', ' ').substring(0, 16);
       },
-      buildRRule(attrs) {
-        const { frequency, interval, interval_unit, repeat_count, repeat_until } = attrs;
-        if (!frequency || frequency === 'ONCE') return null;
-        if (frequency !== 'CUSTOM') return `FREQ=${frequency}`;
-        let rule = `FREQ=${interval_unit}`;
-        if (interval > 1) rule += `;INTERVAL=${interval}`;
-        if (repeat_count) rule += `;COUNT=${repeat_count}`;
-        else if (repeat_until) rule += `;UNTIL=${String(repeat_until).split(/[ T]/)[0].replace(/-/g, '')}T235959Z`;
-        return rule;
-      },
       openEventModatWithDateTime(startAt, endAt) {
         this.selectedEvent = {
           id: null,
@@ -333,10 +321,12 @@ import escapeHtml from '../shared/escape_html.js';
       },
       editEvent(event) {
         this.selectedEvent = {
-          id: event.id,
+          id: event.attributes.calendar_event_id,
           event_name: event.title,
           start_at: this.convertRawDateStringToString(event.attributes.start_at_string),
           end_at: this.convertRawDateStringToString(event.attributes.end_at_string),
+          is_recurring: event.attributes.is_recurring,
+          occurrence_start_at: event.attributes.occurrence_start_at,
           event_type: event.attributes.event_type,
           full_day: event.attributes.full_day,
           users: event.attributes.users.map(user => user.id),
@@ -351,12 +341,24 @@ import escapeHtml from '../shared/escape_html.js';
         }
       },
       async removeEvent(event) {
-        const ok = await this.$refs.deleteEventModal.show();
-        if (ok) {
-          axios.delete(event.attributes.urls.delete_url).then(() => {
+        const { is_recurring: isRecurring, occurrence_start_at: occurrenceStartAt, urls } = event.attributes;
+        let params = {};
+
+        if (isRecurring) {
+          const scope = await askRecurringScope(this, 'delete');
+          if (!scope) return;
+          params = { scope, occurrence_start_at: occurrenceStartAt };
+        } else if (!(await this.$refs.deleteEventModal.show())) {
+          return;
+        }
+
+        axios.delete(urls.delete_url, { params })
+          .then(() => {
             this.fetchEvents();
           })
-        }
+          .catch((error) => {
+            HelperModule.flashAlertMsg(error.response?.data?.errors || this.i18n.t('errors.general'), 'danger');
+          });
       },
 
       fetchEvents() {
@@ -372,6 +374,7 @@ import escapeHtml from '../shared/escape_html.js';
         };
         axios.get(this.eventsUrl, { params })
           .then(response => {
+            // Recurring series come expanded into occurrences, so every item is a one-time event
             let events = response.data.data.map((event) => {
               let start, end, labelMonthGrid, labelTimeGrid;
 
@@ -383,11 +386,10 @@ import escapeHtml from '../shared/escape_html.js';
                 end = Temporal.Instant.from(event.attributes.end_at_string).toZonedDateTimeISO('UTC');
               }
 
-              const rrule = this.buildRRule(event.attributes);
               const itemsLabel = this.itemsLabel(event.attributes.subjects);
               const itemsMonthGrid = itemsLabel ? ` <span class="sx__event-items">· ${itemsLabel}</span>` : '';
               const itemsTimeGrid = itemsLabel ? `<div class="sx__time-grid-event-items truncate">${itemsLabel}</div>` : '';
-              const recurringIcon = rrule ? this.recurringIcon() : '';
+              const recurringIcon = event.attributes.is_recurring ? this.recurringIcon() : '';
 
               const startTime = event.attributes.start_at_formatted.split(' ')[event.attributes.start_at_formatted.split(' ').length - 1]
               const endTime = event.attributes.end_at_formatted.split(' ')[event.attributes.end_at_formatted.split(' ').length - 1]
@@ -413,7 +415,6 @@ import escapeHtml from '../shared/escape_html.js';
                 color: calendarsVariants[event.attributes.event_sub_type || 'no_type'].lightColors.main,
                 attributes: event.attributes,
                 calendarId: event.attributes.event_sub_type || 'no_type',
-                rrule: rrule,
                 _customContent: {
                   monthGrid: labelMonthGrid,
                   timeGrid: labelTimeGrid

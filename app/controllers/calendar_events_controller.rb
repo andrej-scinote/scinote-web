@@ -14,11 +14,16 @@ class CalendarEventsController < ApplicationController
   def index
     load_calendar_events!
     filter_calendar_events!
+    calendar_events = @calendar_events.includes(:created_by, :users, :exceptions, calendar_event_subjects: :subject)
 
     respond_to do |format|
       format.json do
-        render json: @calendar_events.includes(:created_by, :users, calendar_event_subjects: :subject),
-               each_serializer: CalendarEventSerializer
+        if calendar_window
+          render json: calendar_events.flat_map { |event| occurrences_in_window(event) },
+                 each_serializer: CalendarEventOccurrenceSerializer
+        else
+          render json: calendar_events, each_serializer: CalendarEventSerializer
+        end
       end
     end
   end
@@ -56,23 +61,27 @@ class CalendarEventsController < ApplicationController
     removed_ids = current_participant_ids - participant_ids
     new_ids = participant_ids - current_participant_ids
     old_description = @calendar_event.description
+    old_subject_ids = @calendar_event.calendar_event_subjects.map(&:subject_id).sort
 
     ActiveRecord::Base.transaction do
-      @calendar_event.update!(calendar_event_params)
-      event_changed = @calendar_event.saved_changes?
-      description_changed = @calendar_event.saved_change_to_description?
-      subjects_changed = update_subjects!
-      @calendar_event.validate!
+      @calendar_event = CalendarEvents::UpdateService.call(
+        event: @calendar_event,
+        params: calendar_event_params,
+        subjects: @subjects,
+        scope: params[:scope],
+        occurrence_start_at: params[:occurrence_start_at]
+      )
+      subjects_changed = @calendar_event.calendar_event_subjects.map(&:subject_id).sort != old_subject_ids
 
-      calendar_event_annotation_notification(old_description) if description_changed
+      calendar_event_annotation_notification(old_description) if @calendar_event.description != old_description
 
-      log_activity(@calendar_event, :calendar_event_updated) if event_changed || subjects_changed
+      log_activity(@calendar_event, :calendar_event_updated) if @calendar_event.saved_changes? || subjects_changed
       new_ids.each { |user_id| log_activity(@calendar_event, :calendar_event_participant_created, { user_target: user_id }) }
       removed_ids.each { |user_id| log_activity(@calendar_event, :calendar_event_participant_deleted, { user_target: user_id }) }
     end
 
     render json: @calendar_event, serializer: CalendarEventSerializer, user: current_user
-  rescue ActiveRecord::RecordInvalid => e
+  rescue ActiveRecord::RecordInvalid, ArgumentError => e
     Rails.logger.error e.message
     render json: { errors: e.message }, status: :unprocessable_entity
   end
@@ -81,10 +90,10 @@ class CalendarEventsController < ApplicationController
     ActiveRecord::Base.transaction do
       log_activity(@calendar_event, :calendar_event_deleted, { participant_user_ids: @calendar_event.user_ids.join(',') })
 
-      @calendar_event.destroy!
+      CalendarEvents::DestroyService.call(event: @calendar_event, scope: params[:scope], occurrence_start_at: params[:occurrence_start_at])
       render json: { message: :ok }
-    rescue ActiveRecord::RecordInvalid => e
-      render json: { error: e.message }, status: :unprocessable_entity
+    rescue ActiveRecord::RecordInvalid, ArgumentError => e
+      render json: { errors: e.message }, status: :unprocessable_entity
       raise ActiveRecord::Rollback
     end
   end
@@ -177,16 +186,20 @@ class CalendarEventsController < ApplicationController
     end
   end
 
-  def update_subjects!
-    existing_subjects = @calendar_event.calendar_event_subjects.to_a
-    added_subjects = @subjects.reject { |subject| existing_subjects.any? { |event_subject| event_subject.subject == subject } }
-    removed_subjects = existing_subjects.reject { |event_subject| @subjects.include?(event_subject.subject) }
+  def calendar_window
+    return @calendar_window if defined?(@calendar_window)
 
-    added_subjects.each { |subject| @calendar_event.calendar_event_subjects.create!(subject: subject) }
-    removed_subjects.each(&:destroy!)
-    @calendar_event.calendar_event_subjects.reset
+    window = [Time.zone.parse(params[:start_date].to_s), Time.zone.parse(params[:end_date].to_s)]
+    @calendar_window = window.all? ? window : nil
+  rescue ArgumentError
+    @calendar_window = nil
+  end
 
-    added_subjects.any? || removed_subjects.any?
+  # Occurrences of the event that overlap the calendar window; a one-time event is its own occurrence
+  def occurrences_in_window(event)
+    window_start, window_end = calendar_window
+    starts = event.recurring? ? event.occurrences_between(window_start - event.duration, window_end) : [event.first_start]
+    starts.map { |start| CalendarEventOccurrenceSerializer::Occurrence.new(event, start) }
   end
 
   def log_activity(calendar_event, type_of, message_items = {})
@@ -225,9 +238,10 @@ class CalendarEventsController < ApplicationController
     @calendar_events =
       case params[:event_type]
       when 'equipment_booking'
-        CalendarEvent.repository_rows_filter(@parent.repository_rows.select(:id))
+        CalendarEvent.active.repository_rows_filter(@parent.repository_rows.select(:id))
       else
-        CalendarEvent.where(team_id: current_user.teams.select(:id))
+        CalendarEvent.active
+                     .where(team_id: current_user.teams.select(:id))
                      .where(event_type: params[:event_type])
       end
   end

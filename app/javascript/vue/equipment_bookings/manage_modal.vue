@@ -260,6 +260,7 @@ import RepositoryRowSelector from '../shared/repository_row_selector.vue';
 import usersRenderer from '../shared/select_dropdown_renderers/user.vue';
 import DateTimePicker from '../shared/date_time_picker.vue';
 import TinymceEditor from '../shared/tinymce_editor.vue';
+import askRecurringScope from './ask_recurring_scope.js';
 import axios from '../../packs/custom_axios.js';
 import {
   rows_list_team_repositories_path,
@@ -506,16 +507,27 @@ export default {
 
       return params;
     },
-    updateEvent() {
+    async updateEvent() {
       if (this.creating) return;
 
-      this.creating = true;
-
       const payload = this.preparePayload();
+
+      if (this.event.is_recurring) {
+        const scope = await askRecurringScope(this, 'edit');
+        if (!scope) return;
+
+        payload.scope = scope;
+        payload.occurrence_start_at = this.event.occurrence_start_at;
+      }
+
+      this.creating = true;
 
       axios.patch(this.calendarEventUrl, payload)
         .then(() => {
           this.$emit('event:updated');
+        })
+        .catch((error) => {
+          HelperModule.flashAlertMsg(error.response?.data?.errors || this.i18n.t('errors.general'), 'danger');
         })
         .finally(() => {
           this.creating = false;

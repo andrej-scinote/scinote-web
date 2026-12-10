@@ -162,6 +162,61 @@ describe CalendarEvent, type: :model do
       it { expect(event).not_to be_valid }
     end
 
+    describe 'exceptions' do
+      let(:frequency) { 'WEEKLY' }
+      let(:interval) { nil }
+      let(:interval_unit) { nil }
+      let(:saved_event) { event.tap(&:save!) }
+
+      def exception_for(occurrence, **attributes)
+        create :calendar_event, team: saved_event.team, created_by: saved_event.created_by,
+                                recurring_event: saved_event, original_start_at: occurrence,
+                                start_datetime: occurrence, end_datetime: occurrence + 1.hour, **attributes
+      end
+
+      it 'skips overridden and cancelled occurrences' do
+        exception_for(start + 1.week)
+        exception_for(start + 2.weeks, cancelled: true)
+
+        expect(saved_event.occurrences_between(start, start + 3.weeks)).to eq [start, start + 3.weeks]
+        expect(saved_event.occurrences_between(start, start + 3.weeks, include_excluded: true).size).to eq 4
+      end
+
+      it 'does not allow a recurring exception' do
+        exception = build :calendar_event, recurring_event: saved_event, original_start_at: start, frequency: 'DAILY'
+
+        expect(exception).not_to be_valid
+        expect(exception.errors[:frequency]).to be_present
+      end
+
+      it 'requires the original start of an exception' do
+        exception = build :calendar_event, recurring_event: saved_event
+
+        expect(exception).not_to be_valid
+      end
+
+      it 'destroys exceptions with the series' do
+        exception_for(start + 1.week)
+
+        expect { saved_event.destroy! }.to change(CalendarEvent, :count).by(-2)
+      end
+
+      it 'builds an exception placed on the occurrence with the series values' do
+        exception = saved_event.build_exception(start + 1.week)
+
+        expect(exception).to have_attributes(original_start_at: start + 1.week, start_datetime: start + 1.week,
+                                             end_datetime: start + 1.week + 1.hour, frequency: 'ONCE',
+                                             name: saved_event.name)
+        expect(exception.subjects).to match_array(saved_event.subjects)
+        expect(exception).to be_valid
+      end
+
+      it 'finds occurrences only on the series schedule' do
+        expect(saved_event.find_occurrence(start + 1.week)).to eq start + 1.week
+        expect(saved_event.find_occurrence(start + 1.week + 1.minute)).to be_nil
+      end
+    end
+
     describe '#occurrences_between' do
       let(:window_start) { Time.utc(2030, 1, 1) }
       let(:window_end) { Time.utc(2030, 6, 1) }
