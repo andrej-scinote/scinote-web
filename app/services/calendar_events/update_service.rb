@@ -12,15 +12,19 @@ module CalendarEvents
       @occurrence_start_at = occurrence_start_at
     end
 
+    # Unsaved event with the dates, rule and skipped occurrences that #call would save, without writing anything
+    def self.preview(...)
+      new(...).preview
+    end
+
     def call
       ActiveRecord::Base.transaction do
-        unless @scope.present? && @event.part_of_series?
+        unless scoped?
           @event.assign_attributes(@params)
           next save_with_subjects!(@event)
         end
 
-        @override = @event if @event.recurring_event_id?
-        @series, @key = @event.locate_occurrence!(@occurrence_start_at)
+        locate_occurrence!(lock: true)
 
         case @scope
         when 'this' then update_occurrence!
@@ -31,7 +35,66 @@ module CalendarEvents
       end
     end
 
+    def preview
+      record = preview_record
+      record.sync_subjects!(@subjects) if @subjects
+      record
+    end
+
     private
+
+    def scoped?
+      @scope.present? && @event.part_of_series?
+    end
+
+    def locate_occurrence!(lock:)
+      @override = @event if @event.recurring_event_id?
+      @series, @key = @event.locate_occurrence!(@occurrence_start_at, lock: lock)
+    end
+
+    def preview_record
+      unless scoped?
+        return CalendarEvent.new(@event.copyable_attributes.merge(@params)).tap do |record|
+          record.excluded_occurrence_starts = @event.exceptions.pluck(:original_start_at)
+        end
+      end
+
+      locate_occurrence!(lock: false)
+
+      case @scope
+      when 'this' then preview_occurrence
+      when 'following'
+        remaining = @series.exceptions.where(original_start_at: ...@key)
+        @series.first_occurrence?(@key) ? preview_all(remaining) : build_following_series
+      when 'all' then preview_all(@series.exceptions)
+      else raise ArgumentError, "Invalid scope: #{@scope}"
+      end
+    end
+
+    def preview_occurrence
+      base = @override || @series
+      CalendarEvent.new(base.copyable_attributes.except(*CalendarEvent::RULE_ATTRIBUTES)
+                            .merge(editable_params, occurrence_dates, frequency: 'ONCE'))
+    end
+
+    # Overrides that update_all! keeps are shifted along with the series and keep replacing their occurrences
+    def preview_all(exceptions)
+      series = @series.build_series_copy
+      series.assign_attributes(all_series_attributes)
+      return series if comparable_rule(series) != comparable_rule(@series)
+
+      kept = exceptions.where(cancelled: false)
+      kept = kept.where.not(id: @override.id) if @override
+      delta = date_delta || 0
+      series.excluded_occurrence_starts = kept.pluck(:original_start_at).map { |start| start + delta }
+      series
+    end
+
+    def occurrence_dates
+      return @params.slice(*CalendarEvent::DATE_ATTRIBUTES) if submitted_dates
+
+      @override ? @override.attributes.slice(*CalendarEvent::DATE_ATTRIBUTES) : @series.dates_at(@key)
+    end
 
     def update_occurrence!
       exception = @override || @series.exception_at(@key)
@@ -45,20 +108,28 @@ module CalendarEvents
       @series.exceptions.where(original_start_at: @key..).destroy_all
       return update_all! if @series.first_occurrence?(@key)
 
+      new_series = build_following_series
+      @series.truncate_before!(@key)
+      save_with_subjects!(new_series)
+    end
+
+    def build_following_series
       new_series = @series.build_series_copy
       new_series.assign_attributes(series_params.merge(@series.dates_at(@key), shifted_dates(@key)))
 
       # Keep the total number of occurrences when the rule was not changed
       same_rule = new_series.recurrence_rule == @series.recurrence_rule
       new_series.repeat_count -= @series.occurrences_before(@key).size if same_rule && new_series.repeat_count
+      new_series
+    end
 
-      @series.truncate_before!(@key)
-      save_with_subjects!(new_series)
+    def all_series_attributes
+      series_params.merge(shifted_dates(@series.occurrence_key(@series.event_start)))
     end
 
     def update_all!
       previous_rule = comparable_rule(@series)
-      @series.assign_attributes(series_params.merge(shifted_dates(@series.occurrence_key(@series.event_start))))
+      @series.assign_attributes(all_series_attributes)
       rule_changed = comparable_rule(@series) != previous_rule
       save_with_subjects!(@series)
 

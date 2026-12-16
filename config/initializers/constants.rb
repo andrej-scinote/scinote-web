@@ -29,6 +29,9 @@ class Constants
   }.freeze
   # Largest start_date..end_date range calendar events index expands; the margin covers padded month grids
   CALENDAR_EVENT_MAX_WINDOW = 3.months
+  # How far ahead double-booking is checked for a series that never ends, and the hard limit for any event
+  CALENDAR_EVENT_OVERLAP_HORIZON = 1.year
+  CALENDAR_EVENT_OVERLAP_HARD_CAP = 10.years
   # Max characters for rich text fields (in html format)
   RICH_TEXT_MAX_LENGTH = 1000000
   # Max characters for color field (given in HEX format)

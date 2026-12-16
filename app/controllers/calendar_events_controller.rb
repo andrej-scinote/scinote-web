@@ -5,12 +5,12 @@ class CalendarEventsController < ApplicationController
 
   before_action :check_calendar_events_enabled
   before_action :load_parent, only: :index
-  before_action :load_subjects, only: %i(create update)
-  before_action :load_calendar_event, except: %i(index create)
+  before_action :load_subjects, only: %i(create update check_create_overlaps check_update_overlaps)
+  before_action :load_calendar_event, except: %i(index create check_create_overlaps)
   before_action :check_read_permission, only: :show
-  before_action :check_manage_permission, except: %i(index show create)
-  before_action :check_series_manage_permission, only: %i(update destroy)
-  before_action :check_subject_permission, only: %i(create update)
+  before_action :check_manage_permission, except: %i(index show create check_create_overlaps)
+  before_action :check_series_manage_permission, only: %i(update destroy check_update_overlaps)
+  before_action :check_subject_permission, only: %i(create update check_create_overlaps check_update_overlaps)
 
   def index
     return render json: { errors: I18n.t('general.error') }, status: :bad_request unless calendar_window
@@ -118,7 +118,51 @@ class CalendarEventsController < ApplicationController
     end
   end
 
+  def check_create_overlaps
+    event = CalendarEvent.new(calendar_event_params.merge(team: current_team, created_by: current_user))
+    @subjects.each { |subject| event.calendar_event_subjects.build(subject: subject) }
+    return render_invalid_event(event) unless event.valid?
+
+    render_overlapping_subjects(overlap_ranges(event))
+  end
+
+  # Previews the update in memory so the check sees exactly the occurrences the chosen scope would save
+  def check_update_overlaps
+    event = CalendarEvents::UpdateService.preview(
+      event: @calendar_event,
+      params: calendar_event_params,
+      subjects: @subjects,
+      scope: params[:scope],
+      occurrence_start_at: params[:occurrence_start_at]
+    )
+    return render_invalid_event(event) unless event.valid?
+
+    render_overlapping_subjects(overlap_ranges(event),
+                                exclude_series_id: @calendar_event.recurring_event_id || @calendar_event.id)
+  rescue ArgumentError => e
+    Rails.logger.error e.message
+    render json: { errors: e.message }, status: :unprocessable_entity
+  end
+
   private
+
+  def overlap_ranges(event)
+    from = Time.current
+    never_ends = event.recurring? && event.repeat_count.blank? && event.repeat_until.blank?
+    to = from + (never_ends ? Constants::CALENDAR_EVENT_OVERLAP_HORIZON : Constants::CALENDAR_EVENT_OVERLAP_HARD_CAP)
+    event.occurrence_ranges_between(from, to)
+  end
+
+  def render_invalid_event(event)
+    render json: { errors: event.errors.full_messages.to_sentence }, status: :unprocessable_entity
+  end
+
+  def render_overlapping_subjects(ranges, exclude_series_id: nil)
+    subjects = CalendarEvents::OverlapCheckService.call(ranges: ranges, subjects: @subjects,
+                                                        exclude_series_id: exclude_series_id)
+
+    render json: { data: subjects.map { |subject| { id: subject.id, name: subject.name, code: subject.code } } }
+  end
 
   def check_calendar_events_enabled
     render_404 unless Repository.equipment_booking_enabled?
